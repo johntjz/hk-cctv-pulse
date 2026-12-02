@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-LLM HK TD CCTV Congestion & Bus-Bunching Sensor (ONNX CPU)."""
+"""Auto-discovers and scores ALL non-AID HK TD CCTV cameras (H*, K*, NL*, etc.)."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import hashlib
 import json
 from pathlib import Path
 import time
+import xml.etree.ElementTree as ET
 import cv2
 import numpy as np
 import onnxruntime as ort
@@ -17,25 +18,44 @@ OUT_PATH = Path("cctv_pulse.json")
 STATE_PATH = Path(".cache/frame_hashes.json")
 ONNX_PATH = Path(".cache/yolo11s.onnx")
 
-CHOKE_CAMERAS = [
-    "NL128F",  # North Lantau Hwy near Tung Chung
-    "TR101F",  # Tuen Mun Rd - Chai Wan Kok
-    "BC101F",  # San Tin Hwy / Fairview
-    "K614F",   # Lung Cheung Rd / Chak On
-    "K107F",   # Cross-Harbour Tunnel (Kowloon)
-    "H207F",   # Cross-Harbour Tunnel (HK)
-    "ST109F",  # Lion Rock Tunnel Rd
-    "TK105F",  # Tseung Kwan O Tunnel
-]
-
 VEHICLE_CLASSES = {2, 3, 5, 7}
 BUS_CLASS = 5
 CONF_THRES = 0.25
 IOU_THRES = 0.45
 IMGSZ = 320
 BLUR_MIN_VAR = 5.0
+
 TD_HOST = "https://" + "tdcctv" + ".data." + "one.gov.hk"
+CAM_XML_URL = (
+    "https://" + "static.data.gov.hk" + "/td/traffic-snapshot-images/code/Traffic_Camera_Locations_En.xml"
+)
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; HKTransitPulse/1.0)"}
+
+FALLBACK_CAMERAS = [
+    "NL128F", "NL022F", "NL206F", "H207F", "H305F", "H803F",
+    "TR101F", "BC101F", "K614F", "K107F", "ST109F",
+]
+
+
+def discover_non_aid_cameras() -> list[str]:
+    """Pull official TD XML and return all non-AID legacy cameras (H*, K*, NL*, etc.)."""
+    try:
+        r = requests.get(CAM_XML_URL, headers=HEADERS, timeout=12)
+        r.raise_for_status()
+        root = ET.fromstring(r.content)
+        keys = []
+        for elem in root.iter():
+            if elem.tag.endswith("key") and elem.text:
+                cid = elem.text.strip().upper()
+                if not cid.startswith("AID"):
+                    keys.append(cid)
+        unique_keys = sorted(set(keys))
+        if unique_keys:
+            print(f"Discovered {len(unique_keys)} non-AID cameras from TD XML.")
+            return unique_keys
+    except Exception as exc:
+        print(f"XML discovery fallback ({exc})")
+    return FALLBACK_CAMERAS
 
 
 def ensure_onnx_model() -> Path:
@@ -48,6 +68,14 @@ def ensure_onnx_model() -> Path:
     exported = Path(model.export(format="onnx", imgsz=IMGSZ, simplify=True))
     exported.replace(ONNX_PATH)
     return ONNX_PATH
+
+
+def is_yellow_no_service(bgr: np.ndarray) -> bool:
+    """Detect HK TD yellow 'No Service' maintenance card."""
+    crop = bgr[:210, :]
+    b, g, r = crop[:, :, 0], crop[:, :, 1], crop[:, :, 2]
+    yellow_mask = (r > 190) & (g > 150) & (b < 70)
+    return float(np.mean(yellow_mask)) > 0.35
 
 
 def preprocess(bgr: np.ndarray) -> np.ndarray:
@@ -110,73 +138,63 @@ def classify(cars: int, buses: int) -> tuple[str, int]:
     return "CLEAR", 0
 
 
-def fetch_camera(cam_id: str) -> tuple[str, bytes | None, int]:
+def fetch_camera(cam_id: str) -> tuple[str, bytes | None]:
     try:
-        r = requests.get(f"{TD_HOST}/{cam_id}.JPG", headers=HEADERS, allow_redirects=True, timeout=10)
+        r = requests.get(f"{TD_HOST}/{cam_id}.JPG", headers=HEADERS, allow_redirects=True, timeout=8)
         if r.status_code == 200 and len(r.content) > 1000:
-            return cam_id, r.content, r.status_code
-        return cam_id, None, r.status_code
-    except requests.RequestException as exc:
-        print(f"[{cam_id}] fetch error: {exc}")
-        return cam_id, None, 0
+            return cam_id, r.content
+    except requests.RequestException:
+        pass
+    return cam_id, None
 
 
 def main() -> None:
+    t_start = time.perf_counter()
+    cameras = discover_non_aid_cameras()
     onnx_file = ensure_onnx_model()
-    session = ort.InferenceSession(str(onnx_file), providers=["CPUExecutionProvider"])
-    input_name = session.get_inputs()[0].name
 
-    prev_hashes: dict[str, str] = {}
-    if STATE_PATH.exists():
-        try:
-            prev_hashes = json.loads(STATE_PATH.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            prev_hashes = {}
+    sess_opts = ort.SessionOptions()
+    sess_opts.intra_op_num_threads = 2
+    session = ort.InferenceSession(str(onnx_file), sess_options=sess_opts, providers=["CPUExecutionProvider"])
+    input_name = session.get_inputs()[0].name
 
     new_hashes: dict[str, str] = {}
     cams_out: dict[str, dict[str, int | str]] = {}
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        fetched = {cid: (raw, code) for cid, raw, code in pool.map(fetch_camera, CHOKE_CAMERAS)}
+    with ThreadPoolExecutor(max_workers=24) as pool:
+        fetched = dict(pool.map(fetch_camera, cameras))
 
-    for cam_id in CHOKE_CAMERAS:
-        raw, code = fetched.get(cam_id, (None, 0))
+    online_count = 0
+    for cam_id in cameras:
+        raw = fetched.get(cam_id)
         if not raw:
-            print(f"[{cam_id}] OFFLINE (http={code})")
             cams_out[cam_id] = {"state": "OFFLINE", "cars": 0, "buses": 0, "delay_min": 0}
             continue
 
-        sha1 = hashlib.sha1(raw).hexdigest()
-        new_hashes[cam_id] = sha1
-
+        new_hashes[cam_id] = hashlib.sha1(raw).hexdigest()
         arr = np.frombuffer(raw, dtype=np.uint8)
-        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-        if bgr is None:
-            print(f"[{cam_id}] OFFLINE (decode failed)")
+        bgr = cv2.imdecode(arr, dtype=cv2.IMREAD_COLOR) if False else cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if bgr is None or is_yellow_no_service(bgr):
             cams_out[cam_id] = {"state": "OFFLINE", "cars": 0, "buses": 0, "delay_min": 0}
             continue
 
         roi_gray = cv2.cvtColor(bgr[:210, :], cv2.COLOR_BGR2GRAY)
-        lap_var = float(cv2.Laplacian(roi_gray, cv2.CV_64F).var())
-
-        if prev_hashes.get(cam_id) == sha1:
-            # Keep previous state if TD 2-min snapshot simply hasn't ticked yet on a 5-min boundary
-            print(f"[{cam_id}] unchanged sha1, scoring current frame anyway (lap_var={lap_var:.1f})")
-        if lap_var < BLUR_MIN_VAR:
-            print(f"[{cam_id}] OFFLINE (lap_var={lap_var:.1f})")
+        if float(cv2.Laplacian(roi_gray, cv2.CV_64F).var()) < BLUR_MIN_VAR:
             cams_out[cam_id] = {"state": "OFFLINE", "cars": 0, "buses": 0, "delay_min": 0}
             continue
 
         cars, buses = infer_vehicles(session, input_name, bgr)
         state, delay_min = classify(cars, buses)
         cams_out[cam_id] = {"state": state, "cars": cars, "buses": buses, "delay_min": delay_min}
+        online_count += 1
 
     STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    STATE_PATH.write_text(json.dumps(new_hashes, indent=2), encoding="utf-8")
+    STATE_PATH.write_text(json.dumps(new_hashes), encoding="utf-8")
 
     payload = {"ts": int(time.time()), "cams": cams_out}
     OUT_PATH.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
-    print(f"Updated {OUT_PATH} ({OUT_PATH.stat().st_size} bytes): {cams_out}")
+    elapsed = time.perf_counter() - t_start
+    print(f"Scored {len(cameras)} non-AID cams ({online_count} live) in {elapsed:.1f}s -> {OUT_PATH.stat().st_size} bytes")
 
 
 if __name__ == "__main__":

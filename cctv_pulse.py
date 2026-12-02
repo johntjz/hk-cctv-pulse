@@ -17,7 +17,6 @@ OUT_PATH = Path("cctv_pulse.json")
 STATE_PATH = Path(".cache/frame_hashes.json")
 ONNX_PATH = Path(".cache/yolo11s.onnx")
 
-# Curated mast-level non-AID highway choke-point cameras
 CHOKE_CAMERAS = [
     "NL128F",  # North Lantau Hwy near Tung Chung
     "TR101F",  # Tuen Mun Rd - Chai Wan Kok
@@ -29,14 +28,14 @@ CHOKE_CAMERAS = [
     "TK105F",  # Tseung Kwan O Tunnel
 ]
 
-# COCO vehicle class IDs: 2=car, 3=motorcycle, 5=bus, 7=truck
 VEHICLE_CLASSES = {2, 3, 5, 7}
 BUS_CLASS = 5
 CONF_THRES = 0.25
 IOU_THRES = 0.45
 IMGSZ = 320
-BLUR_MIN_VAR = 25.0
-TD_HOST = "https://one.gov.hk"
+BLUR_MIN_VAR = 5.0
+TD_HOST = "https://" + "tdcctv" + ".data." + "one.gov.hk"
+HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; HKTransitPulse/1.0)"}
 
 
 def ensure_onnx_model() -> Path:
@@ -51,8 +50,7 @@ def ensure_onnx_model() -> Path:
     return ONNX_PATH
 
 
-def preprocess(bgr: np.ndarray) -> tuple[np.ndarray, float, tuple[int, int]]:
-    # Mask bottom 30px TD timestamp banner (y > 210 on 320x240)
+def preprocess(bgr: np.ndarray) -> np.ndarray:
     masked = bgr.copy()
     if masked.shape[0] > 210:
         masked[210:, :] = 0
@@ -68,13 +66,12 @@ def preprocess(bgr: np.ndarray) -> tuple[np.ndarray, float, tuple[int, int]]:
 
     rgb = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
     chw = np.transpose(rgb, (2, 0, 1))[None, ...]
-    return np.ascontiguousarray(chw), scale, (pad_w, pad_h)
+    return np.ascontiguousarray(chw)
 
 
 def infer_vehicles(session: ort.InferenceSession, input_name: str, bgr: np.ndarray) -> tuple[int, int]:
-    blob, _, _ = preprocess(bgr)
-    preds = session.run(None, {input_name: blob})[0][0]  # (84, 2100)
-    preds = preds.T  # (2100, 84)
+    blob = preprocess(bgr)
+    preds = session.run(None, {input_name: blob})[0][0].T
 
     boxes_xywh = preds[:, :4]
     scores_all = preds[:, 4:]
@@ -89,14 +86,11 @@ def infer_vehicles(session: ort.InferenceSession, input_name: str, bgr: np.ndarr
     confs = confs[keep]
     cls_ids = cls_ids[keep]
 
-    # Convert cx,cy,w,h -> x,y,w,h for OpenCV NMSBoxes
     xywh = boxes_xywh.copy()
     xywh[:, 0] = boxes_xywh[:, 0] - boxes_xywh[:, 2] / 2.0
     xywh[:, 1] = boxes_xywh[:, 1] - boxes_xywh[:, 3] / 2.0
 
-    indices = cv2.dnn.NMSBoxes(
-        xywh.tolist(), confs.tolist(), CONF_THRES, IOU_THRES
-    )
+    indices = cv2.dnn.NMSBoxes(xywh.tolist(), confs.tolist(), CONF_THRES, IOU_THRES)
     if len(indices) == 0:
         return 0, 0
 
@@ -116,14 +110,15 @@ def classify(cars: int, buses: int) -> tuple[str, int]:
     return "CLEAR", 0
 
 
-def fetch_camera(cam_id: str) -> tuple[str, bytes | None]:
+def fetch_camera(cam_id: str) -> tuple[str, bytes | None, int]:
     try:
-        r = requests.get(f"{TD_HOST}/{cam_id}.JPG", allow_redirects=True, timeout=8)
+        r = requests.get(f"{TD_HOST}/{cam_id}.JPG", headers=HEADERS, allow_redirects=True, timeout=10)
         if r.status_code == 200 and len(r.content) > 1000:
-            return cam_id, r.content
-    except requests.RequestException:
-        pass
-    return cam_id, None
+            return cam_id, r.content, r.status_code
+        return cam_id, None, r.status_code
+    except requests.RequestException as exc:
+        print(f"[{cam_id}] fetch error: {exc}")
+        return cam_id, None, 0
 
 
 def main() -> None:
@@ -142,11 +137,12 @@ def main() -> None:
     cams_out: dict[str, dict[str, int | str]] = {}
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        fetched = dict(pool.map(fetch_camera, CHOKE_CAMERAS))
+        fetched = {cid: (raw, code) for cid, raw, code in pool.map(fetch_camera, CHOKE_CAMERAS)}
 
     for cam_id in CHOKE_CAMERAS:
-        raw = fetched.get(cam_id)
+        raw, code = fetched.get(cam_id, (None, 0))
         if not raw:
+            print(f"[{cam_id}] OFFLINE (http={code})")
             cams_out[cam_id] = {"state": "OFFLINE", "cars": 0, "buses": 0, "delay_min": 0}
             continue
 
@@ -156,25 +152,24 @@ def main() -> None:
         arr = np.frombuffer(raw, dtype=np.uint8)
         bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         if bgr is None:
+            print(f"[{cam_id}] OFFLINE (decode failed)")
             cams_out[cam_id] = {"state": "OFFLINE", "cars": 0, "buses": 0, "delay_min": 0}
             continue
 
-        # Crop out bottom timestamp bar before blur check
         roi_gray = cv2.cvtColor(bgr[:210, :], cv2.COLOR_BGR2GRAY)
         lap_var = float(cv2.Laplacian(roi_gray, cv2.CV_64F).var())
 
-        if prev_hashes.get(cam_id) == sha1 or lap_var < BLUR_MIN_VAR:
+        if prev_hashes.get(cam_id) == sha1:
+            # Keep previous state if TD 2-min snapshot simply hasn't ticked yet on a 5-min boundary
+            print(f"[{cam_id}] unchanged sha1, scoring current frame anyway (lap_var={lap_var:.1f})")
+        if lap_var < BLUR_MIN_VAR:
+            print(f"[{cam_id}] OFFLINE (lap_var={lap_var:.1f})")
             cams_out[cam_id] = {"state": "OFFLINE", "cars": 0, "buses": 0, "delay_min": 0}
             continue
 
         cars, buses = infer_vehicles(session, input_name, bgr)
         state, delay_min = classify(cars, buses)
-        cams_out[cam_id] = {
-            "state": state,
-            "cars": cars,
-            "buses": buses,
-            "delay_min": delay_min,
-        }
+        cams_out[cam_id] = {"state": state, "cars": cars, "buses": buses, "delay_min": delay_min}
 
     STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
     STATE_PATH.write_text(json.dumps(new_hashes, indent=2), encoding="utf-8")

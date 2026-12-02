@@ -1,0 +1,57 @@
+name: HK CCTV Vision Pulse
+
+on:
+  schedule:
+    # Every 5 minutes (100% free & unlimited on public GitHub repos)
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: cctv-pulse
+  cancel-in-progress: true
+
+jobs:
+  pulse:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Cache YOLO11s ONNX & Frame Hashes
+        id: model-cache
+        uses: actions/cache@v4
+        with:
+          path: .cache
+          key: cctv-onnx-v1-${{ github.run_id }}
+          restore-keys: |
+            cctv-onnx-v1-
+
+      - name: Install fast runtime deps (and ultralytics only on cold cache)
+        run: |
+          pip install -q onnxruntime opencv-python-headless numpy requests
+          if [ ! -f ".cache/yolo11s.onnx" ]; then
+            pip install -q ultralytics onnx onnxslim
+          fi
+
+      - name: Run CCTV ONNX inference
+        run: python cctv_pulse.py
+
+      - name: Commit updated cctv_pulse.json
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add cctv_pulse.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update cctv_pulse.json [skip ci]"
+            git push
+          fi

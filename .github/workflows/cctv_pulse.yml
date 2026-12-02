@@ -2,7 +2,6 @@ name: HK CCTV Vision Pulse
 
 on:
   schedule:
-    # Every 5 minutes (100% free & unlimited on public GitHub repos)
     - cron: "*/5 * * * *"
   workflow_dispatch:
 
@@ -19,16 +18,14 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-          cache: "pip"
 
       - name: Cache YOLO11s ONNX & Frame Hashes
-        id: model-cache
         uses: actions/cache@v4
         with:
           path: .cache
@@ -49,7 +46,7 @@ jobs:
       - name: Commit updated cctv_pulse.json
         run: |
           git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.email "41898282+github-actions[bot]@://github.com"
           git add cctv_pulse.json
           if ! git diff --cached --quiet; then
             git commit -m "chore: update cctv_pulse.json [skip ci]"

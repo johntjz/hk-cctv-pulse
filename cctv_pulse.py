@@ -18,9 +18,10 @@ OUT_PATH = Path("cctv_pulse.json")
 STATE_PATH = Path(".cache/frame_hashes.json")
 ONNX_PATH = Path(".cache/yolo11s.onnx")
 
+# COCO classes: 2=car, 3=motorcycle, 5=bus, 7=truck
 VEHICLE_CLASSES = {2, 3, 5, 7}
 BUS_CLASS = 5
-CONF_THRES = 0.25
+CONF_THRES = 0.20  # Lowered from 0.25 -> 0.20 to catch shaded HK minibuses
 IOU_THRES = 0.45
 IMGSZ = 320
 BLUR_MIN_VAR = 5.0
@@ -33,7 +34,7 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; HKTransitPulse/1.0)"}
 
 FALLBACK_CAMERAS = [
     "NL128F", "NL022F", "NL206F", "H207F", "H305F", "H803F",
-    "TR101F", "BC101F", "K614F", "K107F", "ST109F",
+    "TR101F", "BC101F", "K614F", "K107F", "ST109F", "TK101F",
 ]
 
 
@@ -130,10 +131,11 @@ def infer_vehicles(session: ort.InferenceSession, input_name: str, bgr: np.ndarr
 
 
 def classify(cars: int, buses: int) -> tuple[str, int]:
+    """Require total >= 8 alongside buses >= 4 so 2 HK trams on empty tracks don't trigger JAMMED."""
     total = cars + buses
-    if total >= 13 or buses >= 3:
+    if total >= 13 or (buses >= 4 and total >= 8):
         return "JAMMED", 6
-    if total >= 6 or buses == 2:
+    if total >= 6 or buses >= 2:
         return "BUSY", 2
     return "CLEAR", 0
 
@@ -173,7 +175,7 @@ def main() -> None:
 
         new_hashes[cam_id] = hashlib.sha1(raw).hexdigest()
         arr = np.frombuffer(raw, dtype=np.uint8)
-        bgr = cv2.imdecode(arr, dtype=cv2.IMREAD_COLOR) if False else cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         if bgr is None or is_yellow_no_service(bgr):
             cams_out[cam_id] = {"state": "OFFLINE", "cars": 0, "buses": 0, "delay_min": 0}
             continue

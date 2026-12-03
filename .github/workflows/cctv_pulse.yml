@@ -1,8 +1,6 @@
 name: HK CCTV Vision Pulse
 
 on:
-  schedule:
-    - cron: "*/10 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -15,7 +13,7 @@ concurrency:
 jobs:
   pulse:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Checkout repo
         uses: actions/checkout@v5
@@ -25,13 +23,11 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Cache YOLO11s ONNX & Frame Hashes
+      - name: Cache YOLO11s ONNX model
         uses: actions/cache@v4
         with:
-          path: .cache
-          key: cctv-onnx-v1-${{ github.run_id }}
-          restore-keys: |
-            cctv-onnx-v1-
+          path: .cache/yolo11s.onnx
+          key: cctv-onnx-model-v1
 
       - name: Install fast runtime deps (and ultralytics only on cold cache)
         run: |
@@ -46,9 +42,10 @@ jobs:
       - name: Commit updated cctv_pulse.json
         run: |
           git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@://github.com"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add cctv_pulse.json
           if ! git diff --cached --quiet; then
             git commit -m "chore: update cctv_pulse.json"
+            git pull --rebase origin main
             git push
           fi

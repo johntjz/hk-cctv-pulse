@@ -21,8 +21,8 @@ ONNX_PATH = Path(".cache/yolo11s.onnx")
 # COCO classes: 2=car, 3=motorcycle, 5=bus, 7=truck
 VEHICLE_CLASSES = {2, 3, 5, 7}
 BUS_CLASS = 5
-CONF_THRES = 0.20  # Lowered from 0.25 -> 0.20 to catch shaded HK minibuses
-IOU_THRES = 0.45
+CONF_THRES = 0.15  # Lowered to 0.15 to catch distant and shaded vehicles in heavy jams
+IOU_THRES = 0.55   # Increased to 0.55 so overlapping cars in dense traffic are counted individually
 IMGSZ = 320
 BLUR_MIN_VAR = 5.0
 

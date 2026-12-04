@@ -1,6 +1,7 @@
 # Repository Rules for Agents & Contributors
 
-## Role & Architecture
+## Role & Architecture* **External Cron Dispatch Only:** `.github/workflows/cctv_pulse.yml` intentionally uses `workflow_dispatch` only (no GitHub `schedule:` cron). It is triggered externally on a strict 10-minute cadence via an authenticated edge cron scheduler to avoid GitHub Actions cron jitter. Never add a `schedule:` block back into `cctv_pulse.yml`.
+
 * **Public Data-Only Micro-Repo:** Runs a scheduled 10-minute GitHub Actions YOLO11s ONNX computer-vision pipeline (`cctv_pulse.py`) over public Hong Kong TD highway CCTV snapshots and publishes `cctv_pulse.json`.
 * **Downstream Contract:** `cctv_pulse.json` is fetched directly via `://githubusercontent.com` by downstream frontend clients with local snapshot fallbacks.
 
